@@ -2,12 +2,13 @@ const endpoint = 'https://api.odsay.com/v1/api/searchPubTransPathT';
 const coordinateFields = { Sx: 180, Sy: 90, Ex: 180, Ey: 90 };
 const allowedArguments = new Set([...Object.keys(coordinateFields), 'Lang']);
 const pathTypes = { 1: '지하철', 2: '버스', 3: '버스+지하철' };
+const transitModes = new Map([[1, 'subway'], [2, 'bus'], [3, 'walk']]);
 const noRouteCodes = new Set(['3', '4', '5', '6', '-98', '-99']);
 const coordinateInput = { type: 'string', pattern: '^-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?$' };
 
 export const findRouteTool = {
   name: 'find_route',
-  description: '출발지와 도착지의 WGS84 좌표로 ODsay 도시내 대중교통 경로를 조회합니다. IncludeTaxi가 true이면 같은 좌표로 TMAP 택시 주행시간과 예상 요금을 함께 조회합니다.',
+  description: '출발지와 도착지의 WGS84 좌표로 ODsay 도시내 대중교통 경로 및 노선·승하차 구간을 조회합니다. IncludeTaxi가 true이면 같은 좌표로 TMAP 택시 주행시간과 예상 요금을 함께 조회합니다.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -45,6 +46,35 @@ function parseCoordinates(args) {
   return form;
 }
 
+function cleanText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function transitSteps(subPath) {
+  if (!Array.isArray(subPath)) return [];
+
+  const steps = [];
+  for (const segment of subPath) {
+    const mode = transitModes.get(segment?.trafficType);
+    if (!mode) continue;
+
+    const from = cleanText(segment.startName);
+    const to = cleanText(segment.endName);
+    const minutes = Number.isSafeInteger(segment.sectionTime) && segment.sectionTime >= 0 ? segment.sectionTime : null;
+    if (mode === 'walk' && !(minutes > 0 || from || to)) continue;
+
+    let line = '';
+    if (mode !== 'walk') {
+      const lanes = Array.isArray(segment.lane) ? segment.lane : [segment.lane];
+      const lineField = mode === 'bus' ? 'busNo' : 'name';
+      const names = lanes.map((lane) => cleanText(lane?.[lineField]) || cleanText(lane?.[`${lineField}Kor`]));
+      line = [...new Set(names.filter(Boolean))].join(' / ');
+    }
+    steps.push({ mode, line, from, to, minutes });
+  }
+  return steps;
+}
+
 function formatRoute(path) {
   const { info } = path;
   const lines = [`- **이동수단**: 대중교통(${pathTypes[path.pathType] || '혼합'})`, `- **총 소요시간**: ${info.totalTime}분`];
@@ -52,6 +82,8 @@ function formatRoute(path) {
   if (typeof info.firstStartStation === 'string' && typeof info.lastEndStation === 'string') {
     lines.push(`- **승차·하차**: ${info.firstStartStation} → ${info.lastEndStation}`);
   }
+  const steps = transitSteps(path.subPath);
+  if (steps.length) lines.push(`- **이동 구간 JSON**: ${JSON.stringify(steps)}`);
   return lines.join('\n');
 }
 

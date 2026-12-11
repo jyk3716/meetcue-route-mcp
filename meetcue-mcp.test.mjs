@@ -68,6 +68,42 @@ test('forwards exactly the four coordinates and routing settings, preserving the
   assert.ok(!output.includes(apiKey) && !output.includes(coordinates.Sx));
 });
 
+test('preserves ordered ODsay transit legs, same-segment lane options, and meaningful walks', async () => {
+  const [first, second] = odsayResult.result.path;
+  const path = [{
+    ...first,
+    subPath: [
+      { trafficType: 3, sectionTime: 2 },
+      {
+        trafficType: 1, sectionTime: 12, startName: ' 죽전 ', endName: '정자', startX: coordinates.Sx,
+        lane: { name: '수인분당선' },
+      },
+      { trafficType: 3, sectionTime: 0, distance: 0 },
+      {
+        trafficType: 2, sectionTime: 8, startName: '정자역', endName: '판교역',
+        lane: [{ busNo: ' 310 ' }, { busNo: '310' }, { busNoKor: '390' }, { name: '무관한 노선명' }],
+      },
+      { trafficType: 3, sectionTime: 3 },
+      { trafficType: 10, sectionTime: 1 },
+    ],
+  }, second];
+  const response = await findRoute(coordinates, {
+    apiKey, fetchRoute: () => Response.json({ result: { searchType: 0, path } }),
+  });
+  const stepLines = response.split('\n').filter((line) => line.startsWith('- **이동 구간 JSON**: '));
+  assert.equal(stepLines.length, 1);
+  assert.deepEqual(JSON.parse(stepLines[0].slice('- **이동 구간 JSON**: '.length)), [
+    { mode: 'walk', line: '', from: '', to: '', minutes: 2 },
+    { mode: 'subway', line: '수인분당선', from: '죽전', to: '정자', minutes: 12 },
+    { mode: 'bus', line: '310 / 390', from: '정자역', to: '판교역', minutes: 8 },
+    { mode: 'walk', line: '', from: '', to: '', minutes: 3 },
+  ]);
+  assert.match(response, /- \*\*총 소요시간\*\*: 25분/);
+  assert.match(response, /- \*\*승차·하차\*\*: 죽전 → 판교/);
+  assert.match(response, /## 추천 2번 경로/);
+  assert.ok(!response.includes(coordinates.Sx));
+});
+
 test('rejects invalid coordinates and chat fields before any external request', async () => {
   let upstreamCalls = 0;
   const options = { apiKey, fetchRoute: () => { upstreamCalls += 1; return Response.json(odsayResult); } };
