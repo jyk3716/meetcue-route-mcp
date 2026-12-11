@@ -1,0 +1,10 @@
+{
+  "name": "meetcue-route-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=22.9.0" }
+}
