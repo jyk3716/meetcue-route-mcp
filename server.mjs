@@ -7,6 +7,7 @@ const versions = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
 const latestVersion = versions.values().next().value;
 const maxBytes = 16384;
 const poiEndpoint = 'https://apis.openapi.sk.com/tmap/pois';
+const taxiEndpoint = 'https://apis.openapi.sk.com/tmap/routes?version=1';
 const poiLimit = 5;
 const poiFields = [
   'id', 'pkey', 'name', 'frontLat', 'frontLon', 'noorLat', 'noorLon',
@@ -93,6 +94,29 @@ async function searchPoi(keyword, { tmapAppKey, fetchPoi }) {
   }
 }
 
+async function estimateTaxi(args, { tmapAppKey, fetchTaxi }) {
+  if (!tmapAppKey) return '';
+
+  try {
+    const response = await fetchTaxi(taxiEndpoint, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', appKey: tmapAppKey },
+      body: JSON.stringify({
+        startX: Number(args.Sx), startY: Number(args.Sy), endX: Number(args.Ex), endY: Number(args.Ey),
+        reqCoordType: 'WGS84GEO', totalValue: 2,
+      }),
+      redirect: 'error', signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) return '';
+    const { features } = await response.json();
+    const { totalTime, taxiFare } = features?.[0]?.properties ?? {};
+    if (!Number.isSafeInteger(totalTime) || totalTime <= 0 || !Number.isSafeInteger(taxiFare) || taxiFare <= 0) return '';
+    return `## 택시 대안\n- **주행시간(초)**: ${totalTime}\n- **예상 택시 요금**: ${taxiFare}원`;
+  } catch {
+    return '';
+  }
+}
+
 function json(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -115,13 +139,22 @@ async function readMessage(req) {
 
 async function callTool(params, options) {
   try {
-    return { content: [{ type: 'text', text: await findRoute(params.arguments, options) }] };
+    let routeArgs = params.arguments;
+    let includeTaxi = false;
+    if (routeArgs && typeof routeArgs === 'object' && !Array.isArray(routeArgs)) {
+      const { IncludeTaxi, ...transitArgs } = routeArgs;
+      includeTaxi = IncludeTaxi === 'true';
+      routeArgs = transitArgs;
+    }
+    const transit = await findRoute(routeArgs, options);
+    const taxi = includeTaxi ? await estimateTaxi(routeArgs, options) : '';
+    return { content: [{ type: 'text', text: taxi ? `${transit}\n\n${taxi}` : transit }] };
   } catch (error) {
     return { content: [{ type: 'text', text: error.message }], isError: true };
   }
 }
 
-export function buildServer({ apiKey, fetchRoute, tmapAppKey, fetchPoi = fetch, fetchObservation = fetch, allowedOrigins = [] } = {}) {
+export function buildServer({ apiKey, fetchRoute, tmapAppKey, fetchPoi = fetch, fetchTaxi = fetch, fetchObservation = fetch, allowedOrigins = [] } = {}) {
   let observation;
   return createServer({ requestTimeout: 15000 }, async (req, res) => {
     if (req.headers.origin && !allowedOrigins.includes(req.headers.origin)) {
@@ -198,7 +231,7 @@ export function buildServer({ apiKey, fetchRoute, tmapAppKey, fetchPoi = fetch, 
             : { content: [{ type: 'text', text: '발신 IPv4를 확인할 수 없어요.' }], isError: true });
         }
         if (params?.name !== findRouteTool.name) return rpcError(res, 200, id, -32602, 'Unknown tool.');
-        return reply(await callTool(params, { apiKey, fetchRoute }));
+        return reply(await callTool(params, { apiKey, fetchRoute, tmapAppKey, fetchTaxi }));
       }
       default:
         return rpcError(res, 200, id, -32601, 'Method not found.');

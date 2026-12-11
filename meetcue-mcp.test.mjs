@@ -41,6 +41,7 @@ test('negotiates Streamable HTTP initialization and discovers the find_route too
   const tools = (await list.json()).result.tools;
   assert.equal(tools[0].name, 'find_route');
   assert.deepEqual(tools[0].inputSchema.required, ['Sx', 'Sy', 'Ex', 'Ey']);
+  assert.equal(tools[0].inputSchema.properties.IncludeTaxi.type, 'string');
   const poiTool = tools.find((tool) => tool.name === 'search_poi');
   assert.deepEqual(poiTool.inputSchema.required, ['keyword']);
   assert.equal((await fetch(`${url}/mcp`)).status, 405);
@@ -75,6 +76,64 @@ test('rejects invalid coordinates and chat fields before any external request', 
   await assert.rejects(findRoute({ ...coordinates, meeting: '테스트 메시지' }, options), /좌표 및 선택적 언어/);
   await assert.rejects(findRoute(coordinates, { ...options, apiKey: undefined }), /API 키가 설정되지/);
   assert.equal(upstreamCalls, 0);
+});
+
+test('looks up a taxi estimate only when requested, with coordinates and fixed options', async (t) => {
+  const tmapAppKey = 'test-tmap-app-key';
+  let taxiCalls = 0;
+  const url = await startServer(t, {
+    apiKey, tmapAppKey,
+    fetchRoute: async (endpoint, options) => {
+      assert.equal(endpoint, 'https://api.odsay.com/v1/api/searchPubTransPathT');
+      assert.deepEqual(Object.fromEntries(options.body), {
+        SX: coordinates.Sx, SY: coordinates.Sy, EX: coordinates.Ex, EY: coordinates.Ey,
+        OPT: '0', SearchType: '0', output: 'json', lang: '0', apiKey,
+      });
+      return Response.json(odsayResult);
+    },
+    fetchTaxi: async (endpoint, options) => {
+      taxiCalls += 1;
+      assert.equal(endpoint, 'https://apis.openapi.sk.com/tmap/routes?version=1');
+      assert.equal(options.method, 'POST');
+      assert.equal(options.redirect, 'error');
+      assert.deepEqual(options.headers, { Accept: 'application/json', 'Content-Type': 'application/json', appKey: tmapAppKey });
+      assert.deepEqual(JSON.parse(options.body), {
+        startX: 127.10738, startY: 37.32458, endX: 127.11062498, endY: 37.39417102,
+        reqCoordType: 'WGS84GEO', totalValue: 2,
+      });
+      return Response.json({ features: [{ properties: { totalTime: 420, taxiFare: 9300, totalFare: 1100, hidden: tmapAppKey } }] });
+    },
+  });
+  const call = (args) => rpc(url, { id: 8, method: 'tools/call', params: { name: 'find_route', arguments: args } });
+  const plain = (await (await call(coordinates)).json()).result.content[0].text;
+  assert.doesNotMatch(plain, /택시 대안/);
+  const invalid = (await (await call({ ...coordinates, Ey: '91', IncludeTaxi: 'true' })).json()).result;
+  assert.equal(invalid.isError, true);
+  assert.equal(taxiCalls, 0);
+  const result = (await (await call({ ...coordinates, IncludeTaxi: 'true' })).json()).result;
+  assert.equal(result.isError, undefined);
+  assert.equal(taxiCalls, 1);
+  assert.equal(result.content[0].text, `${plain}\n\n## 택시 대안\n- **주행시간(초)**: 420\n- **예상 택시 요금**: 9300원`);
+});
+
+test('returns the original transit result when a taxi estimate fails or is unavailable', async (t) => {
+  const taxis = [
+    () => Response.json({ error: 'private error payload' }, { status: 403 }),
+    () => Response.json({ features: [{ properties: { totalTime: 420 } }] }),
+    () => { throw new DOMException('private error message', 'TimeoutError'); },
+  ];
+  const fetchRoute = () => Response.json(odsayResult);
+  const plain = await findRoute(coordinates, { apiKey, fetchRoute });
+  let taxiCalls = 0;
+  const url = await startServer(t, { apiKey, tmapAppKey: 'test-tmap-app-key', fetchRoute, fetchTaxi: () => taxis[taxiCalls++]() });
+  const request = { id: 9, method: 'tools/call', params: { name: 'find_route', arguments: { ...coordinates, IncludeTaxi: 'true' } } };
+  for (const _ of taxis) {
+    const { result } = await (await rpc(url, request)).json();
+    assert.deepEqual(result, { content: [{ type: 'text', text: plain }] });
+  }
+  const noKey = await startServer(t, { apiKey, fetchRoute, fetchTaxi: () => { taxiCalls += 1; } });
+  assert.deepEqual((await (await rpc(noKey, request)).json()).result, { content: [{ type: 'text', text: plain }] });
+  assert.equal(taxiCalls, taxis.length);
 });
 
 test('handles no route without fabricating a travel time and never exposes upstream details', async () => {

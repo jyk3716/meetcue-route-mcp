@@ -7,7 +7,7 @@ const coordinateInput = { type: 'string', pattern: '^-?[0-9]+(?:[.][0-9]+)?(?:[e
 
 export const findRouteTool = {
   name: 'find_route',
-  description: '출발지와 도착지의 WGS84 좌표로 ODsay 도시내 대중교통 경로를 조회합니다. 이 도구는 입력한 네 좌표를 ODsay 공식 API에 전송합니다.',
+  description: '출발지와 도착지의 WGS84 좌표로 ODsay 도시내 대중교통 경로를 조회합니다. IncludeTaxi가 true이면 같은 좌표로 TMAP 택시 주행시간과 예상 요금을 함께 조회합니다.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -16,6 +16,7 @@ export const findRouteTool = {
       Ex: { ...coordinateInput, description: '도착지 경도' },
       Ey: { ...coordinateInput, description: '도착지 위도' },
       Lang: { type: 'string', description: 'ODsay 언어 코드. 기본값 0(한국어).' },
+      IncludeTaxi: { type: 'string', description: '택시 주행시간과 예상 요금도 조회하려면 true를 입력합니다.' },
     },
     additionalProperties: false,
     required: ['Sx', 'Sy', 'Ex', 'Ey'],
