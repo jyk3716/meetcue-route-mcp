@@ -1,10 +1,31 @@
 import { createServer } from 'node:http';
+import { isIPv4 } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { findRoute, findRouteTool } from './odsay.mjs';
 
 const versions = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
 const latestVersion = versions.values().next().value;
 const maxBytes = 16384;
+
+const egressTool = {
+  name: 'check_egress_ipv4',
+  description: '운영 진단용입니다. 입력 없이 AWS Check IP에 HTTPS 요청을 한 번 보내 관측된 발신 IPv4만 반환합니다.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true, openWorldHint: true },
+};
+
+async function observeEgress(fetchObservation) {
+  try {
+    const response = await fetchObservation('https://checkip.amazonaws.com/', {
+      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return null;
+    const address = (await response.text()).trim();
+    return isIPv4(address) ? address : null;
+  } catch {
+    return null;
+  }
+}
 
 function json(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -34,7 +55,8 @@ async function callTool(params, options) {
   }
 }
 
-export function buildServer({ apiKey, fetchRoute, allowedOrigins = [] } = {}) {
+export function buildServer({ apiKey, fetchRoute, fetchObservation = fetch, allowedOrigins = [] } = {}) {
+  let observation;
   return createServer({ requestTimeout: 15000 }, async (req, res) => {
     if (req.headers.origin && !allowedOrigins.includes(req.headers.origin)) {
       return rpcError(res, 403, null, -32001, 'Unsupported origin.');
@@ -87,10 +109,22 @@ export function buildServer({ apiKey, fetchRoute, allowedOrigins = [] } = {}) {
       case 'ping':
         return reply({});
       case 'tools/list':
-        return reply({ tools: [findRouteTool] });
-      case 'tools/call':
+        return reply({ tools: [findRouteTool, egressTool] });
+      case 'tools/call': {
+        if (params?.name === egressTool.name) {
+          const args = params.arguments;
+          if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)) {
+            return rpcError(res, 200, id, -32602, '이 진단 도구는 입력을 받지 않습니다.');
+          }
+          observation ??= observeEgress(fetchObservation);
+          const address = await observation;
+          return reply(address
+            ? { content: [{ type: 'text', text: address }] }
+            : { content: [{ type: 'text', text: '발신 IPv4를 확인할 수 없어요.' }], isError: true });
+        }
         if (params?.name !== findRouteTool.name) return rpcError(res, 200, id, -32602, 'Unknown tool.');
         return reply(await callTool(params, { apiKey, fetchRoute }));
+      }
       default:
         return rpcError(res, 200, id, -32601, 'Method not found.');
     }

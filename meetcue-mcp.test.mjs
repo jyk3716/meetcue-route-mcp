@@ -94,3 +94,25 @@ test('rejects unexpected browser origins and malformed or unsupported protocol m
   const badJson = await fetch(`${url}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' });
   assert.equal((await badJson.json()).error.code, -32700);
 });
+
+test('observes egress once without sending any caller data, routing parameters or credentials', async (t) => {
+  let calls = 0;
+  const url = await startServer(t, { apiKey, fetchObservation: async (endpoint, options) => {
+    calls += 1;
+    assert.equal(endpoint, 'https://checkip.amazonaws.com/');
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.body, undefined);
+    assert.equal(options.headers, undefined);
+    return new Response('203.0.113.42\n');
+  } });
+  const request = { id: 4, method: 'tools/call', params: { name: 'check_egress_ipv4', arguments: {} } };
+  const rejected = await rpc(url, { ...request, params: { ...request.params, arguments: { Sx: coordinates.Sx } } });
+  assert.equal((await rejected.json()).error.code, -32602);
+  assert.equal(calls, 0);
+  for (const id of [4, 5]) {
+    const response = await rpc(url, { ...request, id });
+    assert.deepEqual((await response.json()).result.content, [{ type: 'text', text: '203.0.113.42' }]);
+  }
+  assert.equal(calls, 1);
+});
