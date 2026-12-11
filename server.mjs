@@ -6,6 +6,25 @@ import { findRoute, findRouteTool } from './odsay.mjs';
 const versions = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
 const latestVersion = versions.values().next().value;
 const maxBytes = 16384;
+const poiEndpoint = 'https://apis.openapi.sk.com/tmap/pois';
+const poiLimit = 5;
+const poiFields = [
+  'id', 'pkey', 'name', 'frontLat', 'frontLon', 'noorLat', 'noorLon',
+  'upperAddrName', 'middleAddrName', 'lowerAddrName', 'detailAddrName', 'firstNo', 'secondNo',
+  'roadName', 'firstBuildNo', 'secondBuildNo',
+];
+
+const searchPoiTool = {
+  name: 'search_poi',
+  description: '장소 이름을 TMAP에서 검색해 주소와 WGS84 좌표 후보를 반환합니다. 약속 장소 이름만 조회에 사용합니다.',
+  inputSchema: {
+    type: 'object',
+    properties: { keyword: { type: 'string', minLength: 1, description: '검색할 장소 이름' } },
+    required: ['keyword'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, openWorldHint: true },
+};
 
 const egressTool = {
   name: 'check_egress_ipv4',
@@ -24,6 +43,53 @@ async function observeEgress(fetchObservation) {
     return isIPv4(address) ? address : null;
   } catch {
     return null;
+  }
+}
+
+function pickFields(record, fields) {
+  const values = fields.map((field) => [field, record?.[field]]);
+  return Object.fromEntries(values.filter(([, value]) => typeof value === 'string' || typeof value === 'number'));
+}
+
+async function searchPoi(keyword, { tmapAppKey, fetchPoi }) {
+  const output = (status_code, poi = [], totalCount = String(poi.length)) => ({
+    status_code,
+    search_keyword: keyword,
+    result: { searchPoiInfo: { totalCount, count: String(poi.length), pois: { poi } } },
+  });
+  if (!tmapAppKey) return output(503);
+
+  const url = new URL(poiEndpoint);
+  url.search = new URLSearchParams({
+    version: '1', searchKeyword: keyword, count: String(poiLimit), resCoordType: 'WGS84GEO',
+  }).toString();
+
+  try {
+    const response = await fetchPoi(url.href, {
+      method: 'GET', headers: { Accept: 'application/json', appKey: tmapAppKey },
+      redirect: 'error', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return output(response.status);
+
+    const { searchPoiInfo } = await response.json();
+    const candidates = searchPoiInfo?.pois?.poi;
+    const totalCount = searchPoiInfo?.totalCount;
+    if (!Array.isArray(candidates)) return output(totalCount === '0' || totalCount === 0 ? 200 : 502);
+    const poi = candidates.filter((candidate) => typeof candidate?.name === 'string').slice(0, poiLimit).map((candidate) => {
+      const addresses = candidate.newAddressList?.newAddress;
+      return {
+        ...pickFields(candidate, poiFields),
+        newAddressList: {
+          newAddress: Array.isArray(addresses)
+            ? addresses.slice(0, poiLimit).map((address) => pickFields(address, ['fullAddressRoad']))
+            : [],
+        },
+      };
+    });
+    const countText = String(totalCount);
+    return output(200, poi, /^\d+$/.test(countText) ? countText : undefined);
+  } catch (error) {
+    return output(error?.name === 'TimeoutError' ? 504 : 502);
   }
 }
 
@@ -55,7 +121,7 @@ async function callTool(params, options) {
   }
 }
 
-export function buildServer({ apiKey, fetchRoute, fetchObservation = fetch, allowedOrigins = [] } = {}) {
+export function buildServer({ apiKey, fetchRoute, tmapAppKey, fetchPoi = fetch, fetchObservation = fetch, allowedOrigins = [] } = {}) {
   let observation;
   return createServer({ requestTimeout: 15000 }, async (req, res) => {
     if (req.headers.origin && !allowedOrigins.includes(req.headers.origin)) {
@@ -109,8 +175,17 @@ export function buildServer({ apiKey, fetchRoute, fetchObservation = fetch, allo
       case 'ping':
         return reply({});
       case 'tools/list':
-        return reply({ tools: [findRouteTool, egressTool] });
+        return reply({ tools: [findRouteTool, searchPoiTool, egressTool] });
       case 'tools/call': {
+        if (params?.name === searchPoiTool.name) {
+          const args = params.arguments;
+          const keyword = typeof args?.keyword === 'string' ? args.keyword.trim() : '';
+          if (!keyword || /[\r\n]/.test(keyword) || Object.keys(args).length !== 1 || Array.isArray(args)) {
+            return rpcError(res, 200, id, -32602, '검색할 장소 이름 하나를 입력해 주세요.');
+          }
+          const result = await searchPoi(keyword, { tmapAppKey, fetchPoi });
+          return reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
+        }
         if (params?.name === egressTool.name) {
           const args = params.arguments;
           if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)) {
@@ -136,7 +211,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const port = Number(process.env.MCP_PORT || 8000);
   const allowedOrigins = (process.env.MCP_ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
   const apiKey = process.env.ODSAY_API_KEY?.trim();
-  buildServer({ apiKey, allowedOrigins }).listen(port, host, () => {
+  const tmapAppKey = process.env.TMAP_APP_KEY?.trim();
+  buildServer({ apiKey, tmapAppKey, allowedOrigins }).listen(port, host, () => {
     console.log(`MeetCue MCP listening on port ${port} at /mcp`);
   });
 }

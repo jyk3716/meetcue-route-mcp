@@ -41,6 +41,8 @@ test('negotiates Streamable HTTP initialization and discovers the find_route too
   const tools = (await list.json()).result.tools;
   assert.equal(tools[0].name, 'find_route');
   assert.deepEqual(tools[0].inputSchema.required, ['Sx', 'Sy', 'Ex', 'Ey']);
+  const poiTool = tools.find((tool) => tool.name === 'search_poi');
+  assert.deepEqual(poiTool.inputSchema.required, ['keyword']);
   assert.equal((await fetch(`${url}/mcp`)).status, 405);
 });
 
@@ -115,4 +117,68 @@ test('observes egress once without sending any caller data, routing parameters o
     assert.deepEqual((await response.json()).result.content, [{ type: 'text', text: '203.0.113.42' }]);
   }
   assert.equal(calls, 1);
+});
+
+test('looks up only the supplied place name and returns the TMAP fields required by the Agent parser', async (t) => {
+  const tmapAppKey = 'test-tmap-app-key';
+  const keyword = '스타벅스 판교알파돔타워점 & 테스트';
+  const poi = {
+    id: '8895118', pkey: '889511800', name: '스타벅스 판교알파돔타워점',
+    frontLat: '37.39417102', frontLon: '127.11062498', upperAddrName: '경기',
+    newAddressList: { newAddress: [{ fullAddressRoad: '경기 성남시 분당구 판교역로 152' }] },
+  };
+  const url = await startServer(t, { tmapAppKey, fetchPoi: async (endpoint, options) => {
+    const requestUrl = new URL(endpoint);
+    assert.equal(`${requestUrl.origin}${requestUrl.pathname}`, 'https://apis.openapi.sk.com/tmap/pois');
+    assert.deepEqual(Object.fromEntries(requestUrl.searchParams), {
+      version: '1', searchKeyword: keyword, count: '5', resCoordType: 'WGS84GEO',
+    });
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'error');
+    assert.deepEqual(options.headers, { Accept: 'application/json', appKey: tmapAppKey });
+    assert.equal(options.body, undefined);
+    return Response.json({ searchPoiInfo: {
+      totalCount: '2', pois: { poi: [{ ...poi, telNo: 'filtered-phone', appKey: tmapAppKey }] },
+    } }, { headers: { 'Set-Cookie': 'filtered-cookie' } });
+  } });
+  const response = await rpc(url, { id: 6, method: 'tools/call', params: { name: 'search_poi', arguments: { keyword: ` ${keyword} ` } } });
+  const { result } = await response.json();
+  const output = result.content[0].text;
+  assert.deepEqual(JSON.parse(output), {
+    status_code: 200, search_keyword: keyword,
+    result: { searchPoiInfo: { totalCount: '2', count: '1', pois: { poi: [poi] } } },
+  });
+  for (const value of [tmapAppKey, 'filtered-phone', 'filtered-cookie']) assert.ok(!output.includes(value));
+});
+
+test('rejects extra TMAP arguments and returns empty candidates for upstream errors', async (t) => {
+  const tmapAppKey = 'test-tmap-app-key';
+  const keyword = '테스트 장소';
+  let upstreamCalls = 0;
+  const responses = [
+    () => Response.json({ secret: tmapAppKey }, { status: 403 }),
+    () => new Response(tmapAppKey),
+    () => Response.json({ searchPoiInfo: { totalCount: '0' } }),
+    () => { throw new DOMException(tmapAppKey, 'TimeoutError'); },
+  ];
+  const url = await startServer(t, { tmapAppKey, fetchPoi: async () => responses[upstreamCalls++]() });
+  const call = (argumentsObject) => rpc(url, {
+    id: 7, method: 'tools/call', params: { name: 'search_poi', arguments: argumentsObject },
+  });
+  const invalid = await call({ keyword, coordinate: '127.0' });
+  assert.equal((await invalid.json()).error.code, -32602);
+  const multiline = await call({ keyword: '장소 이름\n테스트 대화' });
+  assert.equal((await multiline.json()).error.code, -32602);
+  assert.equal(upstreamCalls, 0);
+
+  for (const status of [403, 502, 200, 504]) {
+    const response = await call({ keyword });
+    const { result } = await response.json();
+    const output = result.content[0].text;
+    assert.ok(!output.includes(tmapAppKey));
+    assert.deepEqual(JSON.parse(output), {
+      status_code: status, search_keyword: keyword,
+      result: { searchPoiInfo: { totalCount: '0', count: '0', pois: { poi: [] } } },
+    });
+  }
 });
